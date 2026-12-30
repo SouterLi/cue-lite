@@ -139,6 +139,23 @@
     }
 
     $("#set-quark-state").textContent = s.quark_bound ? `已绑定：${s.quark_account || "夸克账号"}` : "未绑定";
+
+    const syncAllBtn = $("#btn-sync-all");
+    const candidates = syncAllCandidates();
+    syncAllBtn.classList.toggle("hidden", !candidates.length);
+    syncAllBtn.textContent = `一键加入同步列表（${candidates.length}）`;
+  }
+
+  const KNOWN_STATES = ["completed", "exists", "transferring", "queued", "searching"];
+
+  // 只有当夸克已绑定、且每部影片都已确认过是否在网盘中时，才允许一键加入同步列表
+  function syncAllCandidates() {
+    const d = state.data;
+    const movies = d.movies;
+    if (!d.settings.quark_bound || !movies.length) return [];
+    const allKnown = movies.every((m) => KNOWN_STATES.includes(m.state) || Number(m.quark_checked_at || 0) > 0);
+    if (!allKnown) return [];
+    return movies.filter((m) => !m.in_sync && ["idle", "no_resource", "failed"].includes(m.state));
   }
 
   function renderFilters() {
@@ -174,7 +191,7 @@
   function actionsHtml(m) {
     const id = esc(m.id);
     const btns = [];
-    if (!m.in_sync && ["idle", "exists", "no_resource", "failed"].includes(m.state)) {
+    if (!m.in_sync && ["idle", "no_resource", "failed"].includes(m.state)) {
       btns.push(`<button type="button" class="btn btn-sm primary" data-action="movie-sync" data-id="${id}">加入同步列表</button>`);
     }
     if (m.in_sync) {
@@ -183,7 +200,7 @@
     if (["failed", "no_resource"].includes(m.state)) {
       btns.push(`<button type="button" class="btn btn-sm primary" data-action="movie-retry" data-id="${id}">重试</button>`);
     }
-    if (m.state !== "completed") {
+    if (!["completed", "exists"].includes(m.state)) {
       btns.push(`<button type="button" class="btn btn-sm" data-action="movie-check" data-id="${id}">查夸克</button>`);
     }
     return btns.join("");
@@ -467,6 +484,12 @@
       startQr();
     } else if (action === "close-qr") {
       closeQr();
+    } else if (action === "sync-all") {
+      await withBusy(btn, async () => {
+        const res = await api("/api/movies/sync-all", { method: "POST" });
+        await load(true);
+        showToast(`已加入同步列表：${res.count} 部`);
+      });
     } else if (action === "movie-sync") {
       await withBusy(btn, async () => {
         await api(`/api/movies/${id}/sync`, { method: "POST" });

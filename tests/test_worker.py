@@ -369,3 +369,87 @@ def test_transfer_times_out_when_stuck_downloading(tmp_path):
     movie = store.movie(movie["id"])
     assert movie["state"] == db.FAILED
     assert "超时" in movie["message"]
+
+
+def test_auto_check_marks_existing_and_checked_in_one_listing(tmp_path):
+    quark = FakeQuark()
+    quark.folders = [("沙丘2 [a1b2c3d4]", "/Cue影音/沙丘2 [a1b2c3d4]")]
+    douban = FakeDouban(
+        [
+            {"subject_id": "1", "title": "沙丘2", "year": 2024},
+            {"subject_id": "2", "title": "奥本海默", "year": 2023},
+        ]
+    )
+    store, worker, quark, pansou = make_worker(tmp_path, quark=quark, douban=douban)
+    worker.sync_douban(now=1000)
+    listing_calls = []
+    original_ls = quark.ls
+
+    def counting_ls(path):
+        listing_calls.append(path)
+        return original_ls(path)
+
+    quark.ls = counting_ls
+    worker.step(now=2000)
+
+    by_title = {m["title"]: m for m in store.movies()}
+    assert by_title["沙丘2"]["state"] == db.EXISTS
+    assert by_title["沙丘2"]["quark_path"] == "/Cue影音/沙丘2 [a1b2c3d4]"
+    assert by_title["沙丘2"]["quark_checked_at"] == 2000
+    assert by_title["奥本海默"]["state"] == db.IDLE
+    assert by_title["奥本海默"]["quark_checked_at"] == 2000
+    assert len(listing_calls) == 1
+    assert pansou.queries == []
+    assert quark.submitted == []
+    # 已全部确认过，后续不再请求夸克
+    worker.step(now=5000)
+    assert len(listing_calls) == 1
+
+
+def test_auto_check_skips_when_quark_unbound(tmp_path):
+    store = Store(tmp_path)
+    store.set_setting("douban_user_id", "1234567")
+    worker = Worker(store, douban_factory=lambda: FakeDouban([]), pansou_factory=lambda: FakePansou([]))
+    store.upsert_douban([{"subject_id": "1", "title": "沙丘2"}])
+    worker.step(now=2000)
+    movie = store.movie_by_subject("1")
+    assert movie["state"] == db.IDLE
+    assert movie["quark_checked_at"] == 0
+
+
+def test_auto_check_retries_after_failure(tmp_path):
+    quark = FakeQuark()
+    quark.ls_error = ValueError("夸克网盘连接失败，请检查网络后重试")
+    store, worker, quark, _ = make_worker(tmp_path, quark=quark)
+    worker.sync_douban(now=1000)
+    worker.step(now=2000)
+    movie = store.movie_by_subject("1")
+    assert movie["state"] == db.IDLE and movie["quark_checked_at"] == 0
+
+    # 60 秒内不重试
+    calls = []
+
+    def ls_ok(path):
+        calls.append(path)
+        return [{"name": "沙丘2 [a1b2c3d4]", "is_dir": True, "size": 0, "path": "/Cue影音/沙丘2 [a1b2c3d4]"}]
+
+    quark.ls_error = None
+    quark.ls = ls_ok
+    worker.step(now=2030)
+    assert calls == []
+    worker.step(now=2060)
+    assert len(calls) == 1
+    assert store.movie(movie["id"])["state"] == db.EXISTS
+
+
+def test_auto_check_does_not_touch_sync_list_movies(tmp_path):
+    quark = FakeQuark()
+    quark.folders = [("沙丘2 [a1b2c3d4]", "/Cue影音/沙丘2 [a1b2c3d4]")]
+    store, worker, _, _ = make_worker(tmp_path, quark=quark)
+    worker.sync_douban(now=1000)
+    movie = store.movie_by_subject("1")
+    store.add_to_sync(movie["id"])
+    # 队列处理会走 _process_movie 并标为 EXISTS，而不是被自动查重跳过
+    worker.auto_check_quark(now=1500)
+    assert store.movie(movie["id"])["state"] == db.QUEUED
+    assert store.unchecked_for_quark() == []

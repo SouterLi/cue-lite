@@ -50,6 +50,7 @@ def _movie_json(m: dict) -> dict:
         "resource_resolution": m["resource_resolution"],
         "folder": m["folder"],
         "quark_path": m["quark_path"],
+        "quark_checked_at": m["quark_checked_at"],
         "last_search": m["last_search"],
         "marked_date": m["marked_date"],
     }
@@ -133,7 +134,10 @@ def create_app(data_dir: str | None = None, start_worker: bool = True) -> FastAP
         if body.pansou_token is not None:
             store.set_setting("pansou_token", body.pansou_token.strip())
         if body.root_dir is not None and body.root_dir.strip():
-            store.set_setting("root_dir", normalize_cloud_path(body.root_dir.strip()))
+            new_root = normalize_cloud_path(body.root_dir.strip())
+            if new_root != store.root_dir():
+                store.set_setting("root_dir", new_root)
+                store.reset_quark_check()
         worker.wake()
         return _state(store, worker)
 
@@ -143,6 +147,12 @@ def create_app(data_dir: str | None = None, start_worker: bool = True) -> FastAP
         result = worker.sync_douban()
         worker.wake()
         return result
+
+    @app.post("/api/movies/sync-all")
+    def api_movies_sync_all():
+        count = store.add_all_to_sync()
+        worker.wake()
+        return {"ok": True, "count": count}
 
     @app.post("/api/movies/{movie_id}/sync")
     def api_movie_sync(movie_id: int):
@@ -184,6 +194,7 @@ def create_app(data_dir: str | None = None, start_worker: bool = True) -> FastAP
             store.set_setting("quark_cookie", res["cookie"])
             store.set_setting("quark_account", res["account"])
             store.set_setting("quark_uid", res.get("user_id", ""))
+            store.reset_quark_check()
             worker.wake()
             return {"state": "confirmed", "account": res["account"]}
         return res
@@ -201,6 +212,7 @@ def create_app(data_dir: str | None = None, start_worker: bool = True) -> FastAP
         store.set_setting("quark_cookie", cookie)
         store.set_setting("quark_account", info["account"])
         store.set_setting("quark_uid", info.get("uid", ""))
+        store.reset_quark_check()
         worker.wake()
         return {"ok": True, "account": info["account"]}
 

@@ -23,6 +23,7 @@ SEARCH_ERROR_RETRY = 30 * 60
 VERIFY_MAX_TRIES = 20
 MISSING_TASK_GRACE = 180  # seconds to wait for a task id right after entering 'transferring'
 TRANSFER_TIMEOUT = 6 * 3600  # give up on a transfer stuck in 'downloading' after this long
+AUTO_CHECK_RETRY = 60  # seconds between retries when the automatic Quark check fails
 
 
 class Worker:
@@ -49,6 +50,7 @@ class Worker:
         self._sync_lock = threading.Lock()
         self._last_douban_attempt = 0.0
         self._last_poll = 0.0
+        self._last_auto_check = 0.0
         self._verify_retries: dict[int, int] = {}
         self.douban_syncing = False
 
@@ -90,6 +92,7 @@ class Worker:
             except Exception as exc:
                 logger.info("auto Douban sync failed: %s", exc)
         self.process_queue(now)
+        self.auto_check_quark(now)
         if now - self._last_poll >= self.poll_interval:
             self._last_poll = now
             self.poll_transfers(now)
@@ -178,6 +181,7 @@ class Worker:
                     state=db.EXISTS,
                     message=f"夸克网盘已有：{found['path']}",
                     quark_path=found["path"],
+                    quark_checked_at=now,
                     last_search=now,
                 )
                 return
@@ -246,6 +250,55 @@ class Worker:
             if name_matches_title(item["name"], movie["title"], movie["year"]):
                 return item
         return None
+
+    # ---------- automatic Quark existence check ----------
+
+    def auto_check_quark(self, now: float | None = None):
+        """List the Quark root folder once and mark unchecked movies that already exist there."""
+        now = time.time() if now is None else now
+        pending = self.store.unchecked_for_quark()
+        if not pending:
+            return
+        if self._last_auto_check and now - self._last_auto_check < AUTO_CHECK_RETRY:
+            return
+        self._last_auto_check = now
+        quark = None
+        try:
+            quark = self._quark()
+        except ValueError:
+            return
+        if quark is None:
+            return
+        try:
+            try:
+                items = quark.ls(self.store.root_dir())
+            except QuarkNotFoundError:
+                items = []
+            for movie in pending:
+                found = next(
+                    (item for item in items if name_matches_title(item["name"], movie["title"], movie["year"])),
+                    None,
+                )
+                if found:
+                    self.store.update_movie_if_state(
+                        movie["id"],
+                        (db.IDLE, db.NO_RESOURCE, db.FAILED, db.EXISTS),
+                        state=db.EXISTS,
+                        message=f"夸克网盘已有：{found['path']}",
+                        quark_path=found["path"],
+                        next_search_at=0,
+                        quark_checked_at=now,
+                    )
+                else:
+                    self.store.update_movie_if_state(
+                        movie["id"], (db.IDLE, db.NO_RESOURCE, db.FAILED), quark_checked_at=now
+                    )
+        except (QuarkAuthError, QuarkCapacityError):
+            logger.info("auto Quark check skipped: auth or capacity error")
+        except ValueError as exc:
+            logger.info("auto Quark check failed, will retry later: %s", exc)
+        finally:
+            quark.close()
 
     def poll_transfers(self, now: float | None = None):
         now = time.time() if now is None else now
@@ -335,12 +388,14 @@ class Worker:
         finally:
             quark.close()
         if found:
+            now = time.time()
             updated = self.store.update_movie_if_state(
                 movie_id,
                 (db.IDLE, db.QUEUED, db.NO_RESOURCE, db.FAILED, db.EXISTS),
                 state=db.EXISTS,
                 message=f"夸克网盘已有：{found['path']}",
                 quark_path=found["path"],
+                quark_checked_at=now,
                 next_search_at=0,
             )
             if updated is None:
@@ -348,6 +403,9 @@ class Worker:
                 self.store.update_movie(movie_id, quark_path=found["path"])
             return {"found": True, "path": found["path"]}
         self.store.clear_exists(movie_id, "夸克网盘中未找到该资源")
+        self.store.update_movie_if_state(
+            movie_id, (db.IDLE, db.QUEUED, db.NO_RESOURCE, db.FAILED), quark_checked_at=time.time()
+        )
         return {"found": False, "path": ""}
 
 

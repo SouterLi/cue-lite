@@ -61,3 +61,46 @@ def test_settings_defaults(tmp_path):
     assert s.root_dir() == "/Cue影音"
     s.set_setting("root_dir", "/Movies")
     assert s.root_dir() == "/Movies"
+
+
+def test_add_all_to_sync_skips_known_and_existing(tmp_path):
+    s = Store(tmp_path)
+    s.upsert_douban(
+        [
+            {"subject_id": "1", "title": "未追更A"},
+            {"subject_id": "2", "title": "未找到B"},
+            {"subject_id": "3", "title": "失败C"},
+            {"subject_id": "4", "title": "夸克已有D"},
+            {"subject_id": "5", "title": "已入库E"},
+            {"subject_id": "6", "title": "已在同步F"},
+        ]
+    )
+    by_title = {m["title"]: m for m in s.movies()}
+    s.update_movie(by_title["未找到B"]["id"], state=db.NO_RESOURCE)
+    s.update_movie(by_title["失败C"]["id"], state=db.FAILED)
+    s.update_movie(by_title["夸克已有D"]["id"], state=db.EXISTS)
+    s.update_movie(by_title["已入库E"]["id"], state=db.COMPLETED)
+    s.add_to_sync(by_title["已在同步F"]["id"])
+
+    assert s.add_all_to_sync() == 3
+    movies = {m["title"]: m for m in s.movies()}
+    for title in ("未追更A", "未找到B", "失败C"):
+        assert movies[title]["in_sync"] == 1 and movies[title]["state"] == db.QUEUED
+    assert movies["夸克已有D"]["in_sync"] == 0 and movies["夸克已有D"]["state"] == db.EXISTS
+    assert movies["已入库E"]["in_sync"] == 0
+    assert s.add_all_to_sync() == 0
+
+
+def test_unchecked_for_quark_and_reset(tmp_path):
+    s = Store(tmp_path)
+    s.upsert_douban([{"subject_id": "1", "title": "A"}, {"subject_id": "2", "title": "B"}])
+    by_title = {m["title"]: m for m in s.movies()}
+    s.update_movie(by_title["A"]["id"], quark_checked_at=100)
+    s.update_movie(by_title["B"]["id"], state=db.EXISTS, quark_path="/Cue影音/B [x]", quark_checked_at=100)
+    assert s.unchecked_for_quark() == []
+
+    s.reset_quark_check()
+    movies = {m["title"]: m for m in s.movies()}
+    assert movies["A"]["quark_checked_at"] == 0
+    assert movies["B"]["state"] == db.IDLE and movies["B"]["quark_path"] == ""
+    assert [m["title"] for m in s.unchecked_for_quark()] == ["A", "B"]

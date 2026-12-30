@@ -42,6 +42,7 @@ _MOVIE_COLUMNS = (
     "quark_path",
     "next_search_at",
     "transfer_at",
+    "quark_checked_at",
     "last_search",
 )
 
@@ -70,6 +71,7 @@ CREATE TABLE IF NOT EXISTS movies (
     quark_path TEXT NOT NULL DEFAULT '',
     next_search_at REAL NOT NULL DEFAULT 0,
     transfer_at REAL NOT NULL DEFAULT 0,
+    quark_checked_at REAL NOT NULL DEFAULT 0,
     last_search REAL NOT NULL DEFAULT 0,
     created REAL NOT NULL,
     updated REAL NOT NULL
@@ -92,6 +94,8 @@ class Store:
             columns = {row["name"] for row in db.execute("PRAGMA table_info(movies)").fetchall()}
             if "transfer_at" not in columns:
                 db.execute("ALTER TABLE movies ADD COLUMN transfer_at REAL NOT NULL DEFAULT 0")
+            if "quark_checked_at" not in columns:
+                db.execute("ALTER TABLE movies ADD COLUMN quark_checked_at REAL NOT NULL DEFAULT 0")
 
     @contextmanager
     def _connect(self):
@@ -307,3 +311,37 @@ class Store:
         with self._connect() as db:
             rows = db.execute("SELECT * FROM movies WHERE state='transferring' ORDER BY updated ASC").fetchall()
         return [dict(r) for r in rows]
+
+    def unchecked_for_quark(self) -> list[dict]:
+        """Movies outside the sync list that have not been checked against the Quark folder yet."""
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT * FROM movies WHERE in_sync=0 AND state IN ('idle','no_resource','failed') "
+                "AND quark_checked_at<=0 ORDER BY updated DESC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_all_to_sync(self) -> int:
+        """Add every movie that is neither in sync nor already in Quark to the sync list."""
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT id FROM movies WHERE in_sync=0 AND state IN ('idle','no_resource','failed')"
+            ).fetchall()
+        count = 0
+        for row in rows:
+            if self.add_to_sync(row["id"]):
+                count += 1
+        return count
+
+    def reset_quark_check(self) -> None:
+        """Invalidate previous Quark existence checks (after re-binding or changing the root folder)."""
+        now = time.time()
+        with self._connect() as db:
+            db.execute(
+                "UPDATE movies SET quark_checked_at=0, "
+                "state=CASE WHEN state='exists' THEN 'idle' ELSE state END, "
+                "message=CASE WHEN state='exists' THEN '' ELSE message END, "
+                "quark_path=CASE WHEN state='exists' THEN '' ELSE quark_path END, updated=? "
+                "WHERE in_sync=0 AND state IN ('idle','no_resource','failed','exists')",
+                (now,),
+            )
