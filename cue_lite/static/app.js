@@ -145,6 +145,7 @@
     const candidates = syncAllCandidates();
     syncAllBtn.classList.toggle("hidden", !candidates.length);
     syncAllBtn.textContent = `一键加入同步列表（${candidates.length}）`;
+    $("#btn-recheck-quark").classList.toggle("hidden", !(s.quark_bound && state.data.movies.length));
   }
 
   const KNOWN_STATES = ["completed", "exists", "transferring", "queued", "searching"];
@@ -599,6 +600,12 @@
       startQr();
     } else if (action === "close-qr") {
       closeQr();
+    } else if (action === "recheck-quark") {
+      await withBusy(btn, async () => {
+        await api("/api/quark/recheck", { method: "POST" });
+        await load(true);
+        showToast("已重新开始检查夸克网盘");
+      });
     } else if (action === "sync-all") {
       await withBusy(btn, async () => {
         const res = await api("/api/movies/sync-all", { method: "POST" });

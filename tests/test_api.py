@@ -186,3 +186,25 @@ def test_manual_search_and_transfer(tmp_path, monkeypatch):
     bad = c.post("/api/search/transfer", json={"share_url": "https://pan.quark.cn/s/c", "name": "x"})
     assert bad.status_code == 400
     assert "绑定夸克" in bad.json()["detail"]
+
+
+def test_quark_recheck_resets_checks(tmp_path):
+    c, store = app(tmp_path)
+    store.upsert_douban([{"subject_id": "1", "title": "沙丘2"}, {"subject_id": "2", "title": "空文件夹片"}])
+    by_title = {m["title"]: m for m in store.movies()}
+    store.update_movie(by_title["沙丘2"]["id"], state="exists", quark_path="/Cue影音/沙丘2 [x]", quark_checked_at=123)
+    store.update_movie(by_title["空文件夹片"]["id"], quark_checked_at=123)
+
+    bad = c.post("/api/quark/recheck")
+    assert bad.status_code == 400
+    assert "绑定夸克" in bad.json()["detail"]
+
+    store.set_setting("quark_cookie", "__puus=test")
+    worker = c.app.state.worker
+    worker._last_auto_check = 999999
+    assert c.post("/api/quark/recheck").json() == {"ok": True}
+    by_title = {m["title"]: m for m in store.movies()}
+    assert by_title["沙丘2"]["state"] == "idle" and by_title["沙丘2"]["quark_checked_at"] == 0
+    assert by_title["沙丘2"]["quark_path"] == ""
+    assert by_title["空文件夹片"]["quark_checked_at"] == 0
+    assert worker._last_auto_check == 0

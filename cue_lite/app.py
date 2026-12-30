@@ -166,6 +166,15 @@ def create_app(data_dir: str | None = None, start_worker: bool = True) -> FastAP
         worker.wake()
         return _state(store, worker)
 
+    @app.post("/api/quark/recheck")
+    def api_quark_recheck():
+        if not store.get_setting("quark_cookie"):
+            raise ValueError("请先在设置里绑定夸克网盘")
+        store.reset_quark_check()
+        worker._last_auto_check = 0
+        worker.wake()
+        return {"ok": True}
+
     @app.post("/api/douban/sync")
     def api_douban_sync():
         worker._last_douban_attempt = time.time()
