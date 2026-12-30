@@ -41,6 +41,7 @@ _MOVIE_COLUMNS = (
     "folder",
     "quark_path",
     "next_search_at",
+    "transfer_at",
     "last_search",
 )
 
@@ -68,6 +69,7 @@ CREATE TABLE IF NOT EXISTS movies (
     folder TEXT NOT NULL DEFAULT '',
     quark_path TEXT NOT NULL DEFAULT '',
     next_search_at REAL NOT NULL DEFAULT 0,
+    transfer_at REAL NOT NULL DEFAULT 0,
     last_search REAL NOT NULL DEFAULT 0,
     created REAL NOT NULL,
     updated REAL NOT NULL
@@ -87,6 +89,9 @@ class Store:
         self.db_path = self.data_dir / "cue.db"
         with self._connect() as db:
             db.executescript(SCHEMA)
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(movies)").fetchall()}
+            if "transfer_at" not in columns:
+                db.execute("ALTER TABLE movies ADD COLUMN transfer_at REAL NOT NULL DEFAULT 0")
 
     @contextmanager
     def _connect(self):
@@ -150,11 +155,14 @@ class Store:
         with self._connect() as db:
             return self._row(db.execute("SELECT * FROM movies WHERE subject_id=?", (subject_id,)).fetchone())
 
-    def update_movie(self, movie_id: int, **fields) -> dict | None:
+    def _validate_fields(self, fields: dict) -> None:
         allowed = set(_MOVIE_COLUMNS) | {"quark_path"}
         bad = set(fields) - allowed
         if bad:
             raise ValueError(f"非法字段: {sorted(bad)}")
+
+    def update_movie(self, movie_id: int, **fields) -> dict | None:
+        self._validate_fields(fields)
         if not fields:
             return self.movie(movie_id)
         fields["updated"] = time.time()
@@ -165,6 +173,35 @@ class Store:
             )
             row = db.execute("SELECT * FROM movies WHERE id=?", (movie_id,)).fetchone()
         return self._row(row)
+
+    def update_movie_if_state(self, movie_id: int, states: tuple[str, ...], **fields) -> dict | None:
+        """Update only when the movie is still in one of `states`; returns None if it was not."""
+        self._validate_fields(fields)
+        fields["updated"] = time.time()
+        placeholders = ",".join("?" for _ in states)
+        assignments = ",".join(f"{k}=?" for k in fields)
+        with self._connect() as db:
+            cur = db.execute(
+                f"UPDATE movies SET {assignments} WHERE id=? AND state IN ({placeholders})",
+                (*fields.values(), movie_id, *states),
+            )
+            if cur.rowcount == 0:
+                return None
+            return self._row(db.execute("SELECT * FROM movies WHERE id=?", (movie_id,)).fetchone())
+
+    def clear_exists(self, movie_id: int, message: str) -> dict | None:
+        """Move an 'exists' movie back to queued (in sync) or idle (not in sync)."""
+        now = time.time()
+        with self._connect() as db:
+            cur = db.execute(
+                "UPDATE movies SET state = CASE WHEN in_sync=1 THEN 'queued' ELSE 'idle' END, "
+                "message=?, next_search_at = CASE WHEN in_sync=1 THEN 0 ELSE next_search_at END, updated=? "
+                "WHERE id=? AND state='exists'",
+                (message, now, movie_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            return self._row(db.execute("SELECT * FROM movies WHERE id=?", (movie_id,)).fetchone())
 
     def upsert_douban(self, items: list[dict]) -> int:
         """Sync the Douban wish list: present items become in_douban=1, missing ones in_douban=0."""
@@ -257,7 +294,7 @@ class Store:
         now = time.time() if now is None else now
         with self._connect() as db:
             row = db.execute(
-                "SELECT id FROM movies WHERE in_sync=1 AND state='queued' AND next_search_at<=? "
+                "SELECT id FROM movies WHERE in_sync=1 AND state IN ('queued','no_resource') AND next_search_at<=? "
                 "ORDER BY updated ASC LIMIT 1",
                 (now,),
             ).fetchone()

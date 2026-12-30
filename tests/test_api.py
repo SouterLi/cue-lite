@@ -69,3 +69,23 @@ def test_douban_sync_requires_user_id(tmp_path):
     res = c.post("/api/douban/sync")
     assert res.status_code == 400
     assert "豆瓣" in res.json()["detail"]
+
+
+def test_douban_sync_maps_douban_404_to_400(tmp_path, monkeypatch):
+    import httpx
+
+    from cue_lite.douban import DoubanSource
+
+    c, store = app(tmp_path)
+    store.set_setting("douban_user_id", "1234567")
+
+    def handler(request):
+        return httpx.Response(404, text="not found")
+
+    def factory():
+        return DoubanSource(http=httpx.Client(transport=httpx.MockTransport(handler)), sleep=lambda _: None)
+
+    monkeypatch.setattr("cue_lite.worker.DoubanSource", factory)
+    res = c.post("/api/douban/sync")
+    assert res.status_code == 400
+    assert "不存在" in res.json()["detail"] or "未公开" in res.json()["detail"]

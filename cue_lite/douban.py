@@ -169,7 +169,13 @@ class DoubanSource:
                     if "accounts.douban.com" in loc or "/login" in loc or "passport" in loc:
                         raise ValueError("豆瓣片单需要登录或未公开，请确认豆瓣主页片单对所有人可见")
                     raise ValueError("豆瓣页面发生异常跳转，已停止同步")
-                response.raise_for_status()
+                try:
+                    response.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    status = exc.response.status_code
+                    if status == 404:
+                        raise ValueError("豆瓣用户不存在或主页未公开，请检查豆瓣 ID") from None
+                    raise ValueError(f"豆瓣服务异常（HTTP {status}），请稍后再试") from None
                 buf = bytearray()
                 for block in response.iter_bytes():
                     buf.extend(block)

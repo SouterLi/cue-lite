@@ -64,3 +64,28 @@ def test_fetch_wish_detects_captcha():
         raise AssertionError("expected ValueError")
     except ValueError as exc:
         assert "验证" in str(exc)
+
+
+def test_fetch_wish_404_raises_value_error_not_http_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, text="not found")
+
+    source = DoubanSource(http=httpx.Client(transport=httpx.MockTransport(handler)), sleep=lambda _: None)
+    try:
+        source.fetch_wish("1234567")
+        raise AssertionError("expected ValueError")
+    except ValueError as exc:
+        assert not isinstance(exc, httpx.HTTPStatusError)
+        assert "不存在" in str(exc) or "未公开" in str(exc)
+
+
+def test_fetch_wish_500_raises_value_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="service unavailable")
+
+    source = DoubanSource(http=httpx.Client(transport=httpx.MockTransport(handler)), sleep=lambda _: None)
+    try:
+        source.fetch_wish("1234567")
+        raise AssertionError("expected ValueError")
+    except ValueError as exc:
+        assert "503" in str(exc) or "豆瓣服务" in str(exc)

@@ -78,3 +78,19 @@ def test_ls_lists_folders_and_files():
     items = direct.ls("/Cue影音")
     assert [i["name"] for i in items] == ["沙丘2 [a1b2c3d4]", "readme.txt"]
     assert items[0]["path"] == "/Cue影音/沙丘2 [a1b2c3d4]" and items[0]["is_dir"] is True
+
+
+def test_ls_missing_dir_raises_not_found():
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "file/info/path_list" in url:
+            return httpx.Response(200, json=_ok([]))
+        raise AssertionError(url)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), headers={"Cookie": "__puus=abc"})
+    direct = QuarkDirect({"cookie": "__puus=abc"}, http=client)
+    try:
+        direct.ls("/不存在的目录")
+        raise AssertionError("expected QuarkNotFoundError")
+    except quark.QuarkNotFoundError as exc:
+        assert "找不到目录" in str(exc)

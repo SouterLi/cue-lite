@@ -1,7 +1,9 @@
+import pytest
+
 from cue_lite import db
 from cue_lite.db import Store
-from cue_lite.quark import QuarkCapacityError
-from cue_lite.worker import Worker
+from cue_lite.quark import QuarkCapacityError, QuarkNotFoundError
+from cue_lite.worker import TRANSFER_TIMEOUT, Worker
 
 
 class FakeDouban:
@@ -37,8 +39,11 @@ class FakeQuark:
         self.statuses = {}  # remote_id -> status
         self.files = {}
         self.submit_error = None
+        self.ls_error = None
 
     def ls(self, path):
+        if self.ls_error:
+            raise self.ls_error
         return [{"name": name, "is_dir": True, "size": 0, "path": p} for name, p in self.folders]
 
     def submit(self, share_url, folder):
@@ -142,7 +147,7 @@ def test_sync_movie_searches_and_transfers_then_completes(tmp_path):
 
     quark.statuses["task1"] = "finished"
     quark.files[folder] = ["/沙丘2/a.mkv"]
-    worker.poll_transfers()
+    worker.poll_transfers(now=2030)
     movie = store.movie(movie["id"])
     assert movie["state"] == db.COMPLETED
     assert "已入库" in movie["message"]
@@ -157,7 +162,7 @@ def test_finished_without_media_files_is_not_completed(tmp_path):
     folder = quark.submitted[0][1]
     quark.statuses["task1"] = "finished"
     quark.files[folder] = []
-    worker.poll_transfers()
+    worker.poll_transfers(now=2030)
     assert store.movie(movie["id"])["state"] == db.TRANSFERRING
     assert "验证" in store.movie(movie["id"])["message"]
 
@@ -236,3 +241,131 @@ def test_missing_quark_keeps_movie_queued(tmp_path):
     movie = store.movie(movie["id"])
     assert movie["state"] == db.QUEUED
     assert "夸克" in movie["message"]
+
+
+def test_no_resource_is_retried_automatically_when_due(tmp_path):
+    pansou = FakePansou([])
+    store, worker, _, _ = make_worker(tmp_path, pansou=pansou)
+    worker.sync_douban(now=1000)
+    movie = store.movie_by_subject("1")
+    store.add_to_sync(movie["id"])
+    worker.step(now=2000)
+    assert store.movie(movie["id"])["state"] == db.NO_RESOURCE
+    assert len(pansou.queries) == 1
+
+    # 到期前不重新搜索
+    worker.process_queue(now=2000 + 6 * 3600 - 1)
+    assert store.movie(movie["id"])["state"] == db.NO_RESOURCE
+    assert len(pansou.queries) == 1
+
+    # 到期后自动重新搜索
+    worker.process_queue(now=2000 + 6 * 3600)
+    assert len(pansou.queries) == 2
+    assert store.movie(movie["id"])["state"] == db.NO_RESOURCE
+
+
+def test_no_resource_retry_can_complete(tmp_path):
+    pansou = FakePansou([])
+    store, worker, quark, _ = make_worker(tmp_path, pansou=pansou)
+    worker.sync_douban(now=1000)
+    movie = store.movie_by_subject("1")
+    store.add_to_sync(movie["id"])
+    worker.step(now=2000)
+    assert store.movie(movie["id"])["state"] == db.NO_RESOURCE
+
+    pansou.items = _candidates()
+    worker.process_queue(now=2000 + 6 * 3600)
+    assert store.movie(movie["id"])["state"] == db.TRANSFERRING
+    assert len(quark.submitted) == 1
+
+
+def test_quark_network_error_in_queue_requeues_instead_of_searching(tmp_path):
+    quark = FakeQuark()
+    quark.ls_error = ValueError("夸克网盘连接失败，请检查网络后重试")
+    store, worker, quark, pansou = make_worker(tmp_path, quark=quark)
+    worker.sync_douban(now=1000)
+    movie = store.movie_by_subject("1")
+    store.add_to_sync(movie["id"])
+    worker.step(now=2000)
+    movie = store.movie(movie["id"])
+    assert movie["state"] == db.QUEUED
+    assert movie["next_search_at"] == 2000 + 30 * 60
+    assert pansou.queries == []
+    assert quark.submitted == []
+
+
+def test_check_quark_network_error_keeps_state(tmp_path):
+    quark = FakeQuark()
+    quark.folders = [("沙丘2 [a1b2c3d4]", "/Cue影音/沙丘2 [a1b2c3d4]")]
+    store, worker, _, _ = make_worker(tmp_path, quark=quark)
+    worker.sync_douban(now=1000)
+    movie = store.movie_by_subject("1")
+    worker.check_quark(movie["id"])
+    assert store.movie(movie["id"])["state"] == db.EXISTS
+
+    quark.folders = []
+    quark.ls_error = ValueError("夸克网盘连接失败，请检查网络后重试")
+    with pytest.raises(ValueError, match="连接失败"):
+        worker.check_quark(movie["id"])
+    assert store.movie(movie["id"])["state"] == db.EXISTS
+
+
+def test_check_quark_missing_root_dir_is_treated_as_empty(tmp_path):
+    quark = FakeQuark()
+    quark.ls_error = QuarkNotFoundError("夸克网盘中找不到目录 /Cue影音")
+    store, worker, _, _ = make_worker(tmp_path, quark=quark)
+    worker.sync_douban(now=1000)
+    movie = store.movie_by_subject("1")
+    res = worker.check_quark(movie["id"])
+    assert res["found"] is False
+
+
+def test_check_quark_does_not_override_transferring_state(tmp_path):
+    quark = FakeQuark()
+    store, worker, _, _ = make_worker(tmp_path, quark=quark)
+    worker.sync_douban(now=1000)
+    movie = store.movie_by_subject("1")
+
+    def ls_and_flip(_path):
+        # 模拟：列目录期间后台 worker 已把影片推进到 transferring
+        store.update_movie(movie["id"], state=db.TRANSFERRING, quark_task_id="taskX")
+        return [{"name": "沙丘2 [a1b2c3d4]", "is_dir": True, "size": 0, "path": "/Cue影音/沙丘2 [a1b2c3d4]"}]
+
+    quark.ls = ls_and_flip
+    res = worker.check_quark(movie["id"])
+    assert res["found"] is True
+    updated = store.movie(movie["id"])
+    assert updated["state"] == db.TRANSFERRING
+    assert updated["quark_path"] == "/Cue影音/沙丘2 [a1b2c3d4]"
+
+
+def test_transfer_without_task_id_fails_after_grace(tmp_path):
+    store, worker, _, _ = make_worker(tmp_path)
+    worker.sync_douban(now=1000)
+    movie = store.movie_by_subject("1")
+    store.add_to_sync(movie["id"])
+    # 模拟置为 transferring 之后、submit 成功之前进程崩溃
+    store.update_movie(
+        movie["id"], state=db.TRANSFERRING, folder="/Cue影音/沙丘2 [x]", quark_task_id="", transfer_at=1000
+    )
+    worker.poll_transfers(now=1000 + 60)
+    assert store.movie(movie["id"])["state"] == db.TRANSFERRING
+    worker.poll_transfers(now=1000 + 180)
+    movie = store.movie(movie["id"])
+    assert movie["state"] == db.FAILED
+    assert "可重试" in movie["message"] or "重试" in movie["message"]
+
+
+def test_transfer_times_out_when_stuck_downloading(tmp_path):
+    store, worker, quark, _ = make_worker(tmp_path)
+    worker.sync_douban(now=1000)
+    movie = store.movie_by_subject("1")
+    store.add_to_sync(movie["id"])
+    worker.step(now=2000)
+    quark.statuses["task1"] = "downloading"
+    worker.poll_transfers(now=2000 + 60)
+    assert store.movie(movie["id"])["state"] == db.TRANSFERRING
+    worker.poll_transfers(now=2000 + TRANSFER_TIMEOUT + 1)
+    movie = store.movie(movie["id"])
+    assert movie["state"] == db.FAILED
+    assert "超时" in movie["message"]

@@ -44,6 +44,10 @@ class QuarkCapacityError(ValueError):
     """Raised when Quark rejects a request because cloud storage capacity is exhausted."""
 
 
+class QuarkNotFoundError(ValueError):
+    """Raised when a Quark cloud path does not exist."""
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -589,7 +593,7 @@ class QuarkDirect:
                 self._fid_cache[norm] = fid
                 return fid
         if not create:
-            raise ValueError(f"夸克网盘中找不到目录 {norm}")
+            raise QuarkNotFoundError(f"夸克网盘中找不到目录 {norm}")
         fid = self._mkdir(norm)
         self._fid_cache[norm] = fid
         return fid
