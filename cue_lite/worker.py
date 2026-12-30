@@ -239,17 +239,39 @@ class Worker:
                 quark.close()
 
     @staticmethod
-    def _find_in_quark(quark: QuarkDirect, root: str, movie: dict) -> dict | None:
+    def _match_existing(
+        quark: QuarkDirect, items: list[dict], movie: dict, folder_cache: dict | None = None
+    ) -> dict | None:
+        """First listed item matching the title that actually holds video files (empty folders don't count)."""
+        for item in items:
+            if not name_matches_title(item["name"], movie["title"], movie["year"]):
+                continue
+            if not item.get("is_dir"):
+                return item
+            path = item["path"]
+            if folder_cache is not None and path in folder_cache:
+                files = folder_cache[path]
+            else:
+                try:
+                    files = quark.media_files(path)
+                except QuarkAuthError:
+                    raise
+                except ValueError:
+                    files = []
+                if folder_cache is not None:
+                    folder_cache[path] = files
+            if files:
+                return item
+        return None
+
+    def _find_in_quark(self, quark: QuarkDirect, root: str, movie: dict) -> dict | None:
         try:
             items = quark.ls(root)
         except QuarkAuthError:
             raise
         except QuarkNotFoundError:
             return None  # 存放目录还不存在
-        for item in items:
-            if name_matches_title(item["name"], movie["title"], movie["year"]):
-                return item
-        return None
+        return self._match_existing(quark, items, movie)
 
     # ---------- automatic Quark existence check ----------
 
@@ -274,11 +296,9 @@ class Worker:
                 items = quark.ls(self.store.root_dir())
             except QuarkNotFoundError:
                 items = []
+            folder_cache: dict = {}
             for movie in pending:
-                found = next(
-                    (item for item in items if name_matches_title(item["name"], movie["title"], movie["year"])),
-                    None,
-                )
+                found = self._match_existing(quark, items, movie, folder_cache)
                 if found:
                     self.store.update_movie_if_state(
                         movie["id"],
@@ -486,9 +506,7 @@ class Worker:
                 raise
             except QuarkNotFoundError:
                 items = []
-            found = next(
-                (item for item in items if name_matches_title(item["name"], movie["title"], movie["year"])), None
-            )
+            found = self._match_existing(quark, items, movie)
         finally:
             quark.close()
         if found:

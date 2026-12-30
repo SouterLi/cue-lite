@@ -193,6 +193,7 @@ def test_quota_error_marks_failed_and_retry_requeues(tmp_path):
 def test_quark_existing_resource_is_marked_exists_without_transfer(tmp_path):
     quark = FakeQuark()
     quark.folders = [("沙丘2 [a1b2c3d4]", "/Cue影音/沙丘2 [a1b2c3d4]")]
+    quark.files["/Cue影音/沙丘2 [a1b2c3d4]"] = ["沙丘2.mkv"]
     store, worker, quark, pansou = make_worker(tmp_path, quark=quark)
     worker.sync_douban(now=1000)
     movie = store.movie_by_subject("1")
@@ -219,6 +220,7 @@ def test_no_resource_sets_next_retry(tmp_path):
 def test_check_quark_updates_state(tmp_path):
     quark = FakeQuark()
     quark.folders = [("沙丘2 [a1b2c3d4]", "/Cue影音/沙丘2 [a1b2c3d4]")]
+    quark.files["/Cue影音/沙丘2 [a1b2c3d4]"] = ["沙丘2.mkv"]
     store, worker, _, _ = make_worker(tmp_path, quark=quark)
     worker.sync_douban(now=1000)
     movie = store.movie_by_subject("1")
@@ -299,6 +301,7 @@ def test_quark_network_error_in_queue_requeues_instead_of_searching(tmp_path):
 def test_check_quark_network_error_keeps_state(tmp_path):
     quark = FakeQuark()
     quark.folders = [("沙丘2 [a1b2c3d4]", "/Cue影音/沙丘2 [a1b2c3d4]")]
+    quark.files["/Cue影音/沙丘2 [a1b2c3d4]"] = ["沙丘2.mkv"]
     store, worker, _, _ = make_worker(tmp_path, quark=quark)
     worker.sync_douban(now=1000)
     movie = store.movie_by_subject("1")
@@ -327,6 +330,8 @@ def test_check_quark_does_not_override_transferring_state(tmp_path):
     store, worker, _, _ = make_worker(tmp_path, quark=quark)
     worker.sync_douban(now=1000)
     movie = store.movie_by_subject("1")
+
+    quark.files["/Cue影音/沙丘2 [a1b2c3d4]"] = ["沙丘2.mkv"]
 
     def ls_and_flip(_path):
         # 模拟：列目录期间后台 worker 已把影片推进到 transferring
@@ -376,6 +381,7 @@ def test_transfer_times_out_when_stuck_downloading(tmp_path):
 def test_auto_check_marks_existing_and_checked_in_one_listing(tmp_path):
     quark = FakeQuark()
     quark.folders = [("沙丘2 [a1b2c3d4]", "/Cue影音/沙丘2 [a1b2c3d4]")]
+    quark.files["/Cue影音/沙丘2 [a1b2c3d4]"] = ["沙丘2.mkv"]
     douban = FakeDouban(
         [
             {"subject_id": "1", "title": "沙丘2", "year": 2024},
@@ -437,6 +443,7 @@ def test_auto_check_retries_after_failure(tmp_path):
 
     quark.ls_error = None
     quark.ls = ls_ok
+    quark.files["/Cue影音/沙丘2 [a1b2c3d4]"] = ["沙丘2.mkv"]
     worker.step(now=2030)
     assert calls == []
     worker.step(now=2060)
@@ -447,6 +454,7 @@ def test_auto_check_retries_after_failure(tmp_path):
 def test_auto_check_does_not_touch_sync_list_movies(tmp_path):
     quark = FakeQuark()
     quark.folders = [("沙丘2 [a1b2c3d4]", "/Cue影音/沙丘2 [a1b2c3d4]")]
+    quark.files["/Cue影音/沙丘2 [a1b2c3d4]"] = ["沙丘2.mkv"]
     store, worker, _, _ = make_worker(tmp_path, quark=quark)
     worker.sync_douban(now=1000)
     movie = store.movie_by_subject("1")
@@ -525,3 +533,53 @@ def test_manual_transfer_verify_missing_files_fails(tmp_path):
     final = worker.store.manual_task(task["id"])
     assert final["state"] == db.FAILED
     assert "未检出视频文件" in final["message"]
+
+
+def test_empty_matching_folder_does_not_count_as_existing(tmp_path):
+    quark = FakeQuark()
+    quark.folders = [("沙丘2 [a1b2c3d4]", "/Cue影音/沙丘2 [a1b2c3d4]")]  # 只有空文件夹
+    store, worker, quark, _ = make_worker(tmp_path, quark=quark)
+    worker.sync_douban(now=1000)
+
+    # 手动查夸克：空文件夹不算存在
+    movie = store.movie_by_subject("1")
+    res = worker.check_quark(movie["id"])
+    assert res["found"] is False
+    assert store.movie(movie["id"])["state"] == db.IDLE
+
+    # 自动查夸克：标记为已查过，但不是 exists
+    store.update_movie(movie["id"], quark_checked_at=0)
+    worker.auto_check_quark(now=2000)
+    movie = store.movie(movie["id"])
+    assert movie["state"] == db.IDLE
+    assert movie["quark_checked_at"] == 2000
+    assert movie["quark_path"] == ""
+
+
+def test_empty_folder_falls_back_to_next_matching_folder_with_files(tmp_path):
+    quark = FakeQuark()
+    quark.folders = [
+        ("沙丘2 [empty]", "/Cue影音/沙丘2 [empty]"),
+        ("沙丘2 [full]", "/Cue影音/沙丘2 [full]"),
+    ]
+    quark.files["/Cue影音/沙丘2 [full]"] = ["沙丘2.mkv"]
+    store, worker, quark, _ = make_worker(tmp_path, quark=quark)
+    worker.sync_douban(now=1000)
+    worker.auto_check_quark(now=2000)
+    movie = store.movie_by_subject("1")
+    assert movie["state"] == db.EXISTS
+    assert movie["quark_path"] == "/Cue影音/沙丘2 [full]"
+
+
+def test_sync_flow_transfers_when_only_empty_folder_exists(tmp_path):
+    quark = FakeQuark()
+    quark.folders = [("沙丘2 [a1b2c3d4]", "/Cue影音/沙丘2 [a1b2c3d4]")]
+    store, worker, quark, pansou = make_worker(tmp_path, quark=quark)
+    worker.sync_douban(now=1000)
+    movie = store.movie_by_subject("1")
+    store.add_to_sync(movie["id"])
+    worker.step(now=2000)
+    movie = store.movie(movie["id"])
+    assert movie["state"] == db.TRANSFERRING
+    assert len(quark.submitted) == 1
+    assert pansou.queries == ["沙丘2"]
