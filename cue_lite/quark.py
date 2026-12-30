@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import posixpath
 import random
 import re
+import ssl
 import threading
 import time
 import uuid
@@ -14,7 +16,9 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
 
 import httpx
 
-from .netutil import classify_resolved_ip, compact_tls_context, discover_system_http_proxy, normalize_cloud_path
+from .netutil import classify_resolved_ip, discover_system_http_proxy, normalize_cloud_path
+
+logger = logging.getLogger("cue_lite.quark")
 
 BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -28,7 +32,9 @@ QR_CLIENT_ID = "532"
 QR_BIZ = "S:custom|OPT:SAREA@0|OPT:IMMERSIVE@1|OPT:BACK_BTN_STYLE@0"
 MEDIA_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".m2ts", ".iso", ".wmv", ".flv", ".webm", ".rmvb"}
 _AUTH_CODES = {401, 31001, 11001, 10001}
-_QUARK_TLS_CTX = compact_tls_context()  # pan.quark.cn rejects the X25519-pinned handshake
+# compact_tls_context() pins ECDH to X25519 to work around a Cloudflare/OpenSSL 3.5 ClientHello issue,
+# but pan.quark.cn rejects that handshake (TLSV1_ALERT_INTERNAL_ERROR), so Quark requests use OpenSSL defaults.
+_QUARK_TLS_CTX = ssl.create_default_context()
 
 _QR_SESSIONS: dict[str, dict] = {}
 _QR_SESSIONS_LOCK = threading.Lock()
@@ -291,7 +297,11 @@ def _complete_cookie(service_ticket: str, initial_cookies: dict[str, str] | None
         return cookie, account_info["account"], account_info["uid"]
     except QuarkAuthError:
         raise
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
+        host = ""
+        with contextlib.suppress(Exception):
+            host = exc.request.url.host
+        logger.warning("Quark login exchange HTTP failure: type=%s host=%s", type(exc).__name__, host)
         raise ValueError("夸克登录确认超时，请刷新二维码重试") from None
 
 
@@ -355,8 +365,9 @@ def qr_poll(token: str) -> dict:
     except QuarkAuthError as exc:
         _drop_qr_session(token)
         return {"state": "expired", "message": str(exc)}
-    except ValueError:
+    except ValueError as exc:
         _update_qr_session(token, cookies, service_ticket=service_ticket)
+        logger.warning("Quark QR ticket exchange failed temporarily: %s", exc)
         return {"state": "waiting", "message": "登录已确认，正在完成网盘绑定，请稍候"}
     _drop_qr_session(token)
     return {"state": "confirmed", "cookie": cookie, "account": account, "user_id": uid}

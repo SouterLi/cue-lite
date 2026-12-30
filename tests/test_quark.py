@@ -94,3 +94,22 @@ def test_ls_missing_dir_raises_not_found():
         raise AssertionError("expected QuarkNotFoundError")
     except quark.QuarkNotFoundError as exc:
         assert "找不到目录" in str(exc)
+
+
+def test_quark_tls_context_does_not_pin_x25519(monkeypatch):
+    # pan.quark.cn 拒绝 X25519 固定握手（TLSV1_ALERT_INTERNAL_ERROR），夸克请求必须用 OpenSSL 默认上下文
+    import importlib
+    import ssl
+
+    pinned: list[str] = []
+    real_set_curve = ssl.SSLContext.set_ecdh_curve
+
+    def spy(self, curve):
+        pinned.append(curve)
+        return real_set_curve(self, curve)
+
+    monkeypatch.setattr(ssl.SSLContext, "set_ecdh_curve", spy)
+    importlib.reload(quark)
+    assert pinned == []
+    monkeypatch.undo()
+    importlib.reload(quark)
