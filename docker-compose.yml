@@ -1,0 +1,43 @@
+# 极空间 ZOS 部署：GitHub Actions 自动构建公开镜像，极空间 Compose 直接拉取即可。
+# 更新流程：push 到 main -> Actions 构建 -> 极空间 Compose 项目里「拉取镜像并重新部署」。
+services:
+  cue-lite:
+    image: ghcr.io/souterli/cue-lite:latest
+    container_name: cue-lite
+    restart: unless-stopped
+    ports:
+      - "8766:8766"
+    environment:
+      - TZ=Asia/Shanghai
+      - CUE_LITE_PANSOU_URL=http://pansou:8888
+    volumes:
+      - cue-lite-data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  pansou:
+    image: ghcr.io/fish2018/pansou:latest
+    container_name: pansou
+    restart: unless-stopped
+    ports:
+      - "8888:8888"
+    environment:
+      - TZ=Asia/Shanghai
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  cue-lite-data:

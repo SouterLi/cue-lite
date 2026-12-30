@@ -1,0 +1,340 @@
+"""Background worker: Douban sync, PanSou search and Quark transfer polling."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import threading
+import time
+
+from . import db
+from .douban import DoubanRateLimitError, DoubanSource
+from .netutil import clean_folder_title, safe_folder
+from .pansou import PansouClient
+from .quark import QuarkAuthError, QuarkCapacityError, QuarkDirect
+from .release import choose_candidate, name_matches_title
+
+logger = logging.getLogger("cue_lite.worker")
+
+DOUBAN_SYNC_INTERVAL = 10 * 60  # 10 minutes
+POLL_INTERVAL = 10  # seconds between Quark transfer polls
+NO_RESOURCE_RETRY = 6 * 3600
+SEARCH_ERROR_RETRY = 30 * 60
+VERIFY_MAX_TRIES = 20
+
+
+class Worker:
+    def __init__(
+        self,
+        store: db.Store,
+        douban_factory=None,
+        pansou_factory=None,
+        quark_factory=None,
+        douban_interval: float = DOUBAN_SYNC_INTERVAL,
+        poll_interval: float = POLL_INTERVAL,
+    ):
+        self.store = store
+        self._douban_factory = douban_factory or (lambda: DoubanSource())
+        self._pansou_factory = pansou_factory or (
+            lambda: PansouClient(store.pansou_url(), store.get_setting("pansou_token"))
+        )
+        self._quark_factory = quark_factory or (lambda: QuarkDirect({"cookie": store.get_setting("quark_cookie")}))
+        self.douban_interval = douban_interval
+        self.poll_interval = poll_interval
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._sync_lock = threading.Lock()
+        self._last_douban_attempt = 0.0
+        self._last_poll = 0.0
+        self._verify_retries: dict[int, int] = {}
+        self.douban_syncing = False
+
+    # ---------- lifecycle ----------
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="cue-lite-worker", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        self._wake.set()
+        if self._thread:
+            self._thread.join(timeout=5)
+            self._thread = None
+
+    def wake(self):
+        self._wake.set()
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                self.step()
+            except Exception:
+                logger.exception("worker step failed")
+            self._wake.wait(5)
+            self._wake.clear()
+
+    def step(self, now: float | None = None):
+        """One worker iteration (also used directly by tests)."""
+        now = time.time() if now is None else now
+        if self._douban_due(now):
+            self._last_douban_attempt = now
+            try:
+                self.sync_douban(now=now)
+            except Exception as exc:
+                logger.info("auto Douban sync failed: %s", exc)
+        self.process_queue(now)
+        if now - self._last_poll >= self.poll_interval:
+            self._last_poll = now
+            self.poll_transfers()
+
+    # ---------- Douban ----------
+
+    def _douban_due(self, now: float) -> bool:
+        if not self.store.get_setting("douban_user_id"):
+            return False
+        try:
+            backoff_until = float(self.store.get_setting("douban_backoff_until", "0") or 0)
+        except ValueError:
+            backoff_until = 0
+        if now < backoff_until:
+            return False
+        return now - self._last_douban_attempt >= self.douban_interval
+
+    def sync_douban(self, now: float | None = None) -> dict:
+        now = time.time() if now is None else now
+        uid = self.store.get_setting("douban_user_id")
+        if not uid:
+            raise ValueError("请先在设置里填写豆瓣主页链接或豆瓣 ID")
+        with self._sync_lock:
+            self.douban_syncing = True
+            source = None
+            try:
+                source = self._douban_factory()
+                items = source.fetch_wish(uid)
+                count = self.store.upsert_douban(items)
+                if source.nickname:
+                    self.store.set_setting("douban_nickname", source.nickname)
+                self.store.set_setting("douban_last_sync", str(now))
+                self.store.set_setting("douban_last_message", f"已同步 {count} 部想看")
+                self.store.delete_setting("douban_backoff_until")
+                return {"ok": True, "count": count, "nickname": source.nickname}
+            except DoubanRateLimitError as exc:
+                self.store.set_setting("douban_last_message", str(exc))
+                self.store.set_setting("douban_backoff_until", str(now + 30 * 60))
+                raise
+            except Exception as exc:
+                self.store.set_setting("douban_last_message", f"同步失败：{exc}")
+                raise
+            finally:
+                self.douban_syncing = False
+                if source is not None:
+                    source.close()
+
+    # ---------- search + transfer ----------
+
+    def _quark(self) -> QuarkDirect | None:
+        if not self.store.get_setting("quark_cookie"):
+            return None
+        return self._quark_factory()
+
+    def process_queue(self, now: float | None = None):
+        now = time.time() if now is None else now
+        for _ in range(20):
+            movie = self.store.claim_queued(now)
+            if not movie:
+                break
+            self._process_movie(movie, now)
+
+    def _process_movie(self, movie: dict, now: float):
+        quark = None
+        try:
+            try:
+                quark = self._quark()
+            except ValueError as exc:
+                self.store.update_movie(
+                    movie["id"], state=db.QUEUED, message=str(exc), next_search_at=now + 30
+                )
+                return
+            if quark is None:
+                self.store.update_movie(
+                    movie["id"],
+                    state=db.QUEUED,
+                    message="尚未绑定夸克网盘，绑定后自动开始搜索",
+                    next_search_at=now + 30,
+                )
+                return
+            root = self.store.root_dir()
+            found = self._find_in_quark(quark, root, movie)
+            if found:
+                self.store.update_movie(
+                    movie["id"],
+                    state=db.EXISTS,
+                    message=f"夸克网盘已有：{found['path']}",
+                    quark_path=found["path"],
+                    last_search=now,
+                )
+                return
+            pansou = self._pansou_factory()
+            try:
+                candidates = pansou.search(movie["title"])
+            finally:
+                if hasattr(pansou, "close"):
+                    pansou.close()
+            candidate = choose_candidate(movie["title"], movie["year"], candidates)
+            if not candidate:
+                self.store.update_movie(
+                    movie["id"],
+                    state=db.NO_RESOURCE,
+                    message="未找到合适的夸克资源，6 小时后自动重试",
+                    next_search_at=now + NO_RESOURCE_RETRY,
+                    last_search=now,
+                )
+                return
+            share_url = candidate["share_url"]
+            folder = f"{root.rstrip('/')}/{safe_folder(clean_folder_title(movie['title']))} [{_short_hash(share_url)}]"
+            self.store.update_movie(
+                movie["id"],
+                state=db.TRANSFERRING,
+                message=f"正在转存：{candidate['name']}",
+                share_url=share_url,
+                resource_name=candidate["name"],
+                resource_size=int(candidate.get("size") or 0),
+                resource_resolution=int(candidate.get("resolution") or 0),
+                folder=folder,
+                last_search=now,
+            )
+            try:
+                remote_id = quark.submit(share_url, folder)
+            except Exception as exc:
+                msg = str(exc) if isinstance(exc, ValueError) else "提交夸克转存失败，请重试"
+                self.store.update_movie(movie["id"], state=db.FAILED, message=msg)
+                return
+            self.store.update_movie(
+                movie["id"], quark_task_id=remote_id, message="已提交夸克转存，等待完成"
+            )
+        except (QuarkCapacityError, QuarkAuthError) as exc:
+            self.store.update_movie(movie["id"], state=db.FAILED, message=str(exc))
+        except ValueError as exc:
+            # PanSou 暂时不可用等：稍后自动重试
+            self.store.update_movie(
+                movie["id"],
+                state=db.QUEUED,
+                message=f"{exc}（稍后自动重试）",
+                next_search_at=now + SEARCH_ERROR_RETRY,
+            )
+        finally:
+            if quark is not None:
+                quark.close()
+
+    @staticmethod
+    def _find_in_quark(quark: QuarkDirect, root: str, movie: dict) -> dict | None:
+        try:
+            items = quark.ls(root)
+        except QuarkAuthError:
+            raise
+        except ValueError:
+            return None  # 存放目录还不存在
+        for item in items:
+            if name_matches_title(item["name"], movie["title"], movie["year"]):
+                return item
+        return None
+
+    def poll_transfers(self):
+        movies = self.store.transferring()
+        if not movies:
+            return
+        quark = None
+        try:
+            quark = self._quark()
+        except ValueError:
+            quark = None
+        if quark is None:
+            return
+        try:
+            for movie in movies:
+                self._poll_one(quark, movie)
+        finally:
+            quark.close()
+
+    def _poll_one(self, quark: QuarkDirect, movie: dict):
+        try:
+            status = quark.status_task({"remote_id": movie["quark_task_id"], "folder": movie["folder"]})
+            if status["status"] == "finished":
+                try:
+                    files = quark.media_files(movie["folder"])
+                except ValueError:
+                    files = []
+                if files:
+                    self._verify_retries.pop(movie["id"], None)
+                    self.store.update_movie(
+                        movie["id"], state=db.COMPLETED, message=f"已入库：{len(files)} 个视频文件"
+                    )
+                    return
+                tries = self._verify_retries.get(movie["id"], 0) + 1
+                if tries >= VERIFY_MAX_TRIES:
+                    self._verify_retries.pop(movie["id"], None)
+                    self.store.update_movie(
+                        movie["id"], state=db.FAILED, message="夸克转存完成但目标目录未检出视频文件"
+                    )
+                else:
+                    self._verify_retries[movie["id"]] = tries
+                    self.store.update_movie(movie["id"], message="夸克转存完成，正在验证文件")
+            elif status["status"] == "downloading":
+                self._verify_retries.pop(movie["id"], None)
+                self.store.update_movie(movie["id"], message="夸克正在转存")
+            elif status["status"] == "error":
+                self._verify_retries.pop(movie["id"], None)
+                self.store.update_movie(movie["id"], state=db.FAILED, message="夸克转存失败，可重试")
+        except (QuarkCapacityError, QuarkAuthError) as exc:
+            self._verify_retries.pop(movie["id"], None)
+            self.store.update_movie(movie["id"], state=db.FAILED, message=str(exc))
+        except Exception:
+            logger.info("temporary failure polling transfer for movie %s", movie["id"])
+
+    # ---------- manual actions ----------
+
+    def check_quark(self, movie_id: int) -> dict:
+        movie = self.store.movie(movie_id)
+        if not movie:
+            raise ValueError("影片不存在")
+        quark = self._quark()
+        if quark is None:
+            raise ValueError("请先在设置里绑定夸克网盘")
+        try:
+            root = self.store.root_dir()
+            try:
+                items = quark.ls(root)
+            except QuarkAuthError:
+                raise
+            except ValueError:
+                items = []
+            found = next(
+                (item for item in items if name_matches_title(item["name"], movie["title"], movie["year"])), None
+            )
+        finally:
+            quark.close()
+        if found:
+            fields = {"quark_path": found["path"]}
+            if movie["state"] in (db.IDLE, db.QUEUED, db.SEARCHING, db.NO_RESOURCE, db.FAILED, db.EXISTS):
+                fields["state"] = db.EXISTS
+                fields["message"] = f"夸克网盘已有：{found['path']}"
+                fields["next_search_at"] = 0
+            self.store.update_movie(movie_id, **fields)
+            return {"found": True, "path": found["path"]}
+        if movie["state"] == db.EXISTS:
+            self.store.update_movie(
+                movie_id,
+                state=db.QUEUED if movie["in_sync"] else db.IDLE,
+                message="夸克网盘中未找到该资源",
+                next_search_at=0 if movie["in_sync"] else movie["next_search_at"],
+            )
+        return {"found": False, "path": ""}
+
+
+def _short_hash(value: str) -> str:
+    return hashlib.sha1(("cue-lite\n" + value).encode()).hexdigest()[:8]
