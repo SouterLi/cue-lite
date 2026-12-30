@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from cue_lite import db
@@ -453,3 +455,73 @@ def test_auto_check_does_not_touch_sync_list_movies(tmp_path):
     worker.auto_check_quark(now=1500)
     assert store.movie(movie["id"])["state"] == db.QUEUED
     assert store.unchecked_for_quark() == []
+
+
+def test_manual_search_sorts_4k_and_larger_first(tmp_path):
+    items = [
+        {"name": "a.1080p", "title": "a", "resolution": 1080, "size": 50, "share_url": "https://pan.quark.cn/s/a"},
+        {"name": "b.2160p.small", "title": "b", "resolution": 2160, "size": 10, "share_url": "https://pan.quark.cn/s/b"},
+        {"name": "c.2160p.big", "title": "c", "resolution": 2160, "size": 30, "share_url": "https://pan.quark.cn/s/c"},
+    ]
+    pansou = FakePansou(items)
+    _, worker, _, _ = make_worker(tmp_path, pansou=pansou)
+    results = worker.search_resources("沙丘2")
+    assert [r["name"] for r in results] == ["c.2160p.big", "b.2160p.small", "a.1080p"]
+    assert pansou.queries == ["沙丘2"]
+
+
+def test_manual_transfer_submits_polls_and_completes(tmp_path):
+    _, worker, quark, _ = make_worker(tmp_path)
+    task = worker.transfer_manual(
+        "https://pan.quark.cn/s/abc", name="沙丘2.2024.2160p.mkv", title="沙丘2", passcode="1234"
+    )
+    assert task["state"] == db.TRANSFERRING
+    assert task["quark_task_id"] == "task1"
+    share_url, folder = quark.submitted[0]
+    assert share_url == "https://pan.quark.cn/s/abc?pwd=1234"
+    assert folder.startswith("/Cue影音/沙丘2 [") and folder.endswith("]")
+
+    # 重复提交同一链接不会重复转存
+    again = worker.transfer_manual("https://pan.quark.cn/s/abc?pwd=1234", title="沙丘2")
+    assert again["id"] == task["id"]
+    assert len(quark.submitted) == 1
+
+    quark.statuses["task1"] = "finished"
+    worker.poll_transfers(now=time.time())
+    assert worker.store.manual_task(task["id"])["state"] == db.TRANSFERRING  # 还没验证到视频文件
+
+    quark.files[folder] = [{"name": "沙丘2.mkv", "size": 1}]
+    worker.poll_transfers(now=time.time())
+    done = worker.store.manual_task(task["id"])
+    assert done["state"] == db.COMPLETED
+    assert "1 个视频文件" in done["message"]
+
+
+def test_manual_transfer_submit_error_marks_failed(tmp_path):
+    _, worker, quark, _ = make_worker(tmp_path)
+    quark.submit_error = QuarkCapacityError("夸克网盘空间不足")
+    with pytest.raises(ValueError, match="空间不足"):
+        worker.transfer_manual("https://pan.quark.cn/s/abc", name="x")
+    tasks = worker.store.manual_tasks()
+    assert tasks[0]["state"] == db.FAILED
+    assert "空间不足" in tasks[0]["message"]
+
+
+def test_manual_transfer_requires_quark_binding(tmp_path):
+    store, worker, _, _ = make_worker(tmp_path)
+    store.set_setting("quark_cookie", "")
+    with pytest.raises(ValueError, match="绑定夸克"):
+        worker.transfer_manual("https://pan.quark.cn/s/abc", name="x")
+
+
+def test_manual_transfer_verify_missing_files_fails(tmp_path):
+    from cue_lite.worker import VERIFY_MAX_TRIES
+
+    _, worker, quark, _ = make_worker(tmp_path)
+    task = worker.transfer_manual("https://pan.quark.cn/s/abc", name="x")
+    quark.statuses["task1"] = "finished"
+    for _ in range(VERIFY_MAX_TRIES):
+        worker.poll_transfers(now=time.time())
+    final = worker.store.manual_task(task["id"])
+    assert final["state"] == db.FAILED
+    assert "未检出视频文件" in final["message"]

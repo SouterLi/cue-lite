@@ -104,3 +104,29 @@ def test_unchecked_for_quark_and_reset(tmp_path):
     assert movies["A"]["quark_checked_at"] == 0
     assert movies["B"]["state"] == db.IDLE and movies["B"]["quark_path"] == ""
     assert [m["title"] for m in s.unchecked_for_quark()] == ["A", "B"]
+
+
+def test_manual_task_lifecycle(tmp_path):
+    store = Store(tmp_path)
+    task = store.create_manual_task(
+        title="沙丘2", name="沙丘2.mkv", share_url="https://pan.quark.cn/s/a", folder="/Cue影音/沙丘2 [x]", now=100
+    )
+    assert task["state"] == "transferring"
+    updated = store.update_manual_task(task["id"], quark_task_id="task1", message="已提交")
+    assert updated["quark_task_id"] == "task1"
+    assert store.manual_task_by_share("https://pan.quark.cn/s/a")["id"] == task["id"]
+    assert [t["id"] for t in store.transferring_manual()] == [task["id"]]
+    assert store.manual_tasks()[0]["id"] == task["id"]
+
+    store.update_manual_task(task["id"], state="failed", message="失败")
+    assert store.manual_task_by_share("https://pan.quark.cn/s/a") is None
+    assert store.transferring_manual() == []
+
+    # 失败后可以重新提交
+    again = store.create_manual_task(title="沙丘2", name="沙丘2.mkv", share_url="https://pan.quark.cn/s/a", folder="/f")
+    assert again["id"] != task["id"]
+
+    import pytest
+
+    with pytest.raises(ValueError):
+        store.update_manual_task(task["id"], id=1)

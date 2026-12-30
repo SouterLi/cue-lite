@@ -17,6 +17,7 @@
       <div class="top-actions">
         <span id="douban-status" class="pill"></span>
         <span id="quark-status" class="pill"></span>
+        <button id="btn-manual-search" type="button" class="btn" data-action="open-search">手动搜索</button>
         <button id="btn-sync-douban" type="button" class="btn">同步豆瓣</button>
         <button id="btn-settings" type="button" class="btn">设置</button>
       </div>
@@ -77,6 +78,29 @@
         <div class="modal-foot">
           <button type="button" class="btn primary" data-action="save-settings">保存设置</button>
           <button type="button" class="btn" data-action="close-settings">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="search-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="手动搜索资源">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h2>手动搜索资源</h2>
+          <button type="button" class="icon-btn" data-action="close-search" aria-label="关闭">×</button>
+        </div>
+        <div class="modal-body">
+          <section class="field">
+            <div class="row-inline">
+              <input id="manual-query" type="search" placeholder="输入想找的资源，例如：沙丘2 4K" />
+              <button type="button" class="btn primary" data-action="manual-search">搜索</button>
+            </div>
+            <p id="manual-status" class="help">通过 PanSou 搜索夸克网盘资源，选一个点「转存」就会保存到存放目录。</p>
+          </section>
+          <ul id="manual-results" class="manual-list"></ul>
+          <section class="field">
+            <label>手动转存记录</label>
+            <ul id="manual-tasks" class="manual-list"></ul>
+          </section>
         </div>
       </div>
     </div>

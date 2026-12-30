@@ -11,7 +11,7 @@ from . import db
 from .douban import DoubanRateLimitError, DoubanSource
 from .netutil import clean_folder_title, safe_folder
 from .pansou import PansouClient
-from .quark import QuarkAuthError, QuarkCapacityError, QuarkDirect, QuarkNotFoundError
+from .quark import QuarkAuthError, QuarkCapacityError, QuarkDirect, QuarkNotFoundError, with_passcode
 from .release import choose_candidate, name_matches_title
 
 logger = logging.getLogger("cue_lite.worker")
@@ -303,7 +303,8 @@ class Worker:
     def poll_transfers(self, now: float | None = None):
         now = time.time() if now is None else now
         movies = self.store.transferring()
-        if not movies:
+        manual = self.store.transferring_manual()
+        if not movies and not manual:
             return
         quark = None
         try:
@@ -315,6 +316,8 @@ class Worker:
         try:
             for movie in movies:
                 self._poll_one(quark, movie, now)
+            for task in manual:
+                self._poll_manual(quark, task, now)
         finally:
             quark.close()
 
@@ -364,6 +367,107 @@ class Worker:
             self.store.update_movie(movie["id"], state=db.FAILED, message=str(exc))
         except Exception:
             logger.info("temporary failure polling transfer for movie %s", movie["id"])
+
+    # ---------- manual search & transfer ----------
+
+    def search_resources(self, query: str) -> list[dict]:
+        """Search PanSou for Quark resources, 4K / larger files first."""
+        pansou = self._pansou_factory()
+        try:
+            results = pansou.search(query)
+        finally:
+            if hasattr(pansou, "close"):
+                pansou.close()
+        return sorted(
+            results,
+            key=lambda r: (int(r.get("resolution") or 0), int(r.get("size") or 0)),
+            reverse=True,
+        )
+
+    def transfer_manual(self, share_url: str, name: str = "", title: str = "", passcode: str = "") -> dict:
+        """Submit the chosen resource straight to Quark and track it like a normal transfer."""
+        share_url = str(share_url or "").strip()
+        if not share_url:
+            raise ValueError("缺少夸克分享链接")
+        passcode = str(passcode or "").strip()
+        if passcode:
+            share_url = with_passcode(share_url, passcode)
+        quark = self._quark()
+        if quark is None:
+            raise ValueError("请先在设置里绑定夸克网盘")
+        try:
+            existing = self.store.manual_task_by_share(share_url)
+            if existing:
+                return existing
+            display_title = (title or name or "未命名资源").strip()
+            root = self.store.root_dir()
+            folder = (
+                f"{root.rstrip('/')}/{safe_folder(clean_folder_title(display_title))} [{_short_hash(share_url)}]"
+            )
+            now = time.time()
+            task = self.store.create_manual_task(
+                title=display_title, name=name or display_title, share_url=share_url, folder=folder, now=now
+            )
+            try:
+                remote_id = quark.submit(share_url, folder)
+            except Exception as exc:
+                msg = str(exc) if isinstance(exc, ValueError) else "提交夸克转存失败，请重试"
+                self.store.update_manual_task(task["id"], state=db.FAILED, message=msg)
+                raise ValueError(msg) from None
+            return self.store.update_manual_task(
+                task["id"], quark_task_id=remote_id, message="已提交夸克转存，等待完成"
+            )
+        finally:
+            quark.close()
+
+    def _poll_manual(self, quark: QuarkDirect, task: dict, now: float):
+        started = float(task.get("transfer_at") or 0) or float(task.get("updated") or 0)
+        key = ("manual", task["id"])
+        try:
+            if not task["quark_task_id"]:
+                if now - started >= MISSING_TASK_GRACE:
+                    self._verify_retries.pop(key, None)
+                    self.store.update_manual_task(
+                        task["id"], state=db.FAILED, message="夸克转存任务未成功创建，可重试"
+                    )
+                return
+            status = quark.status_task({"remote_id": task["quark_task_id"], "folder": task["folder"]})
+            if status["status"] == "finished":
+                try:
+                    files = quark.media_files(task["folder"])
+                except ValueError:
+                    files = []
+                if files:
+                    self._verify_retries.pop(key, None)
+                    self.store.update_manual_task(
+                        task["id"], state=db.COMPLETED, message=f"已入库：{len(files)} 个视频文件"
+                    )
+                    return
+                tries = self._verify_retries.get(key, 0) + 1
+                if tries >= VERIFY_MAX_TRIES:
+                    self._verify_retries.pop(key, None)
+                    self.store.update_manual_task(
+                        task["id"], state=db.FAILED, message="夸克转存完成但目标目录未检出视频文件"
+                    )
+                else:
+                    self._verify_retries[key] = tries
+                    self.store.update_manual_task(task["id"], message="夸克转存完成，正在验证文件")
+            elif status["status"] == "downloading":
+                self._verify_retries.pop(key, None)
+                if now - started > TRANSFER_TIMEOUT:
+                    self.store.update_manual_task(task["id"], state=db.FAILED, message="夸克转存超时，可重试")
+                else:
+                    self.store.update_manual_task(task["id"], message="夸克正在转存")
+            elif status["status"] == "error":
+                self._verify_retries.pop(key, None)
+                self.store.update_manual_task(task["id"], state=db.FAILED, message="夸克转存失败，可重试")
+            elif now - started > TRANSFER_TIMEOUT:
+                self.store.update_manual_task(task["id"], state=db.FAILED, message="夸克转存超时，可重试")
+        except (QuarkCapacityError, QuarkAuthError) as exc:
+            self._verify_retries.pop(key, None)
+            self.store.update_manual_task(task["id"], state=db.FAILED, message=str(exc))
+        except Exception:
+            logger.info("temporary failure polling manual transfer %s", task["id"])
 
     # ---------- manual actions ----------
 

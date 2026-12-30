@@ -36,6 +36,30 @@ class CookieBody(BaseModel):
     cookie: str
 
 
+class SearchBody(BaseModel):
+    query: str
+
+
+class ManualTransferBody(BaseModel):
+    share_url: str
+    name: str = ""
+    title: str = ""
+    passcode: str = ""
+
+
+def _manual_json(t: dict) -> dict:
+    return {
+        "id": t["id"],
+        "title": t["title"],
+        "name": t["name"],
+        "folder": t["folder"],
+        "state": t["state"],
+        "message": t["message"],
+        "created": t["created"],
+        "updated": t["updated"],
+    }
+
+
 def _movie_json(m: dict) -> dict:
     return {
         "id": m["id"],
@@ -79,6 +103,7 @@ def _state(store: Store, worker: Worker) -> dict:
             "pansou_token_set": bool(store.get_setting("pansou_token")),
         },
         "movies": [_movie_json(m) for m in store.movies()],
+        "manual_tasks": [_manual_json(t) for t in store.manual_tasks()],
     }
 
 
@@ -147,6 +172,19 @@ def create_app(data_dir: str | None = None, start_worker: bool = True) -> FastAP
         result = worker.sync_douban()
         worker.wake()
         return result
+
+    @app.post("/api/search")
+    def api_search(body: SearchBody):
+        query = body.query.strip()
+        if not query:
+            raise ValueError("请输入要搜索的资源名")
+        return {"query": query, "results": worker.search_resources(query)}
+
+    @app.post("/api/search/transfer")
+    def api_search_transfer(body: ManualTransferBody):
+        task = worker.transfer_manual(body.share_url, body.name, body.title, body.passcode)
+        worker.wake()
+        return _manual_json(task)
 
     @app.post("/api/movies/sync-all")
     def api_movies_sync_all():

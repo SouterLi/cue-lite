@@ -76,7 +76,22 @@ CREATE TABLE IF NOT EXISTS movies (
     created REAL NOT NULL,
     updated REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS manual_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    share_url TEXT NOT NULL,
+    folder TEXT NOT NULL DEFAULT '',
+    quark_task_id TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'transferring',
+    message TEXT NOT NULL DEFAULT '',
+    transfer_at REAL NOT NULL DEFAULT 0,
+    created REAL NOT NULL,
+    updated REAL NOT NULL
+);
 """
+
+_MANUAL_COLUMNS = ("title", "name", "share_url", "folder", "quark_task_id", "state", "message", "transfer_at")
 
 
 def default_data_dir() -> Path:
@@ -332,6 +347,57 @@ class Store:
             if self.add_to_sync(row["id"]):
                 count += 1
         return count
+
+    # ---------- manual transfer tasks ----------
+
+    def create_manual_task(self, *, title: str, name: str, share_url: str, folder: str, now: float | None = None) -> dict:
+        now = time.time() if now is None else now
+        with self._connect() as db:
+            cur = db.execute(
+                "INSERT INTO manual_tasks(title, name, share_url, folder, quark_task_id, state, message, transfer_at, "
+                "created, updated) VALUES(?,?,?,?,'','transferring','正在提交夸克转存',?,?,?)",
+                (title, name, share_url, folder, now, now, now),
+            )
+            row = db.execute("SELECT * FROM manual_tasks WHERE id=?", (cur.lastrowid,)).fetchone()
+        return dict(row)
+
+    def update_manual_task(self, task_id: int, **fields) -> dict | None:
+        bad = set(fields) - set(_MANUAL_COLUMNS)
+        if bad:
+            raise ValueError(f"非法字段: {sorted(bad)}")
+        if not fields:
+            return self.manual_task(task_id)
+        fields["updated"] = time.time()
+        assignments = ",".join(f"{k}=?" for k in fields)
+        with self._connect() as db:
+            db.execute(f"UPDATE manual_tasks SET {assignments} WHERE id=?", (*fields.values(), task_id))
+            row = db.execute("SELECT * FROM manual_tasks WHERE id=?", (task_id,)).fetchone()
+        return self._row(row)
+
+    def manual_task(self, task_id: int) -> dict | None:
+        with self._connect() as db:
+            return self._row(db.execute("SELECT * FROM manual_tasks WHERE id=?", (task_id,)).fetchone())
+
+    def manual_tasks(self, limit: int = 20) -> list[dict]:
+        with self._connect() as db:
+            rows = db.execute("SELECT * FROM manual_tasks ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def manual_task_by_share(self, share_url: str) -> dict | None:
+        """Latest manual transfer for the same share link, if it is still running or already completed."""
+        with self._connect() as db:
+            return self._row(
+                db.execute(
+                    "SELECT * FROM manual_tasks WHERE share_url=? AND state IN ('transferring','completed') "
+                    "ORDER BY id DESC LIMIT 1",
+                    (share_url,),
+                ).fetchone()
+            )
+
+    def transferring_manual(self) -> list[dict]:
+        with self._connect() as db:
+            rows = db.execute("SELECT * FROM manual_tasks WHERE state='transferring' ORDER BY id ASC").fetchall()
+        return [dict(r) for r in rows]
 
     def reset_quark_check(self) -> None:
         """Invalidate previous Quark existence checks (after re-binding or changing the root folder)."""

@@ -13,6 +13,7 @@
     qr: null,
     qrTimer: null,
     qrPolling: false,
+    manual: { query: "", results: [], status: "" },
   };
 
   const STATES = {
@@ -262,12 +263,13 @@
   async function load(force = false) {
     try {
       const data = await api("/api/state");
-      const key = JSON.stringify([data.movies, data.settings, data.version]);
+      const key = JSON.stringify([data.movies, data.settings, data.version, data.manual_tasks]);
       if (!force && key === state.lastKey) return;
       state.lastKey = key;
       state.data = data;
       render();
       if (!$("#settings-modal").classList.contains("hidden")) fillSettingsForm(false);
+      if (!$("#search-modal").classList.contains("hidden")) renderManualTasks();
     } catch (err) {
       // 网络抖动时静默，下次轮询再试
     }
@@ -430,6 +432,111 @@
     }
   }
 
+  // ---------- manual search ----------
+
+  function openSearch() {
+    $("#search-modal").classList.remove("hidden");
+    renderManualResults();
+    renderManualTasks();
+    setTimeout(() => $("#manual-query").focus(), 0);
+  }
+
+  function closeSearch() {
+    $("#search-modal").classList.add("hidden");
+  }
+
+  function renderManualResults() {
+    const ul = $("#manual-results");
+    const m = state.manual;
+    $("#manual-status").textContent = m.status || "通过 PanSou 搜索夸克网盘资源，选一个点「转存」就会保存到存放目录。";
+    if (!m.results.length) {
+      ul.innerHTML = "";
+      return;
+    }
+    ul.innerHTML = m.results
+      .map((r, idx) => {
+        const info = [resLabel(r.resolution), formatSize(r.size), r.year ? `${r.year}` : ""].filter(Boolean).join(" · ");
+        return `
+          <li class="manual-item">
+            <div class="manual-item-main">
+              <div class="manual-item-name">${esc(r.name || r.title)}</div>
+              ${info ? `<div class="manual-item-meta">${esc(info)}</div>` : ""}
+            </div>
+            <button type="button" class="btn btn-sm primary" data-action="manual-transfer" data-idx="${idx}">转存</button>
+          </li>`;
+      })
+      .join("");
+  }
+
+  function renderManualTasks() {
+    const ul = $("#manual-tasks");
+    const tasks = (state.data && state.data.manual_tasks) || [];
+    if (!tasks.length) {
+      ul.innerHTML = `<li class="muted small">还没有手动转存记录</li>`;
+      return;
+    }
+    ul.innerHTML = tasks
+      .map((t) => {
+        const meta = STATES[t.state] || { label: t.state, cls: "grey" };
+        const detail = t.message ? `<div class="manual-item-meta">${esc(t.message)}</div>` : "";
+        return `
+          <li class="manual-item">
+            <div class="manual-item-main">
+              <div class="manual-item-name">${esc(t.name || t.title)}</div>
+              ${detail}
+            </div>
+            <span class="badge ${meta.cls}">${esc(meta.label)}</span>
+          </li>`;
+      })
+      .join("");
+  }
+
+  async function manualSearch(btn) {
+    const query = $("#manual-query").value.trim();
+    if (!query) {
+      state.manual.status = "请输入要搜索的资源名";
+      renderManualResults();
+      return;
+    }
+    await withBusy(btn, async () => {
+      state.manual.query = query;
+      state.manual.status = "正在搜索…";
+      renderManualResults();
+      try {
+        const res = await api("/api/search", { method: "POST", body: { query } });
+        state.manual.results = res.results || [];
+        state.manual.status = state.manual.results.length
+          ? `「${query}」找到 ${state.manual.results.length} 个资源`
+          : `「${query}」没有找到夸克资源`;
+      } catch (err) {
+        state.manual.results = [];
+        state.manual.status = err.message || "搜索失败";
+      }
+      renderManualResults();
+    });
+  }
+
+  async function manualTransfer(btn) {
+    const idx = Number(btn.dataset.idx);
+    const r = state.manual.results[idx];
+    if (!r) return;
+    await withBusy(btn, async () => {
+      const task = await api("/api/search/transfer", {
+        method: "POST",
+        body: { share_url: r.share_url, name: r.name || "", title: r.title || "", passcode: r.passcode || "" },
+      });
+      await load(true);
+      if (task.state === "completed") {
+        showToast("该资源已在夸克网盘入库");
+      } else if (task.state === "transferring") {
+        showToast("已提交转存，任务在后台进行");
+      } else {
+        showToast(task.message || "转存失败，请重试", true);
+      }
+      renderManualTasks();
+    });
+  }
+
   // ---------- actions ----------
 
   async function withBusy(btn, fn) {
@@ -468,6 +575,14 @@
       state.filter = btn.dataset.filter;
       renderFilters();
       renderList();
+    } else if (action === "open-search") {
+      openSearch();
+    } else if (action === "close-search") {
+      closeSearch();
+    } else if (action === "manual-search") {
+      await manualSearch(btn);
+    } else if (action === "manual-transfer") {
+      await manualTransfer(btn);
     } else if (action === "open-settings") {
       openSettings();
     } else if (action === "close-settings") {
@@ -527,7 +642,14 @@
     if (e.key === "Escape") {
       closeSettings();
       closeQr();
+      closeSearch();
+    } else if (e.key === "Enter" && e.target && e.target.id === "manual-query") {
+      e.preventDefault();
+      manualSearch($("#search-modal [data-action='manual-search']"));
     }
+  });
+  $("#search-modal").addEventListener("click", (e) => {
+    if (e.target.id === "search-modal") closeSearch();
   });
   $("#settings-modal").addEventListener("click", (e) => {
     if (e.target.id === "settings-modal") closeSettings();

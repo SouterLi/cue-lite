@@ -128,3 +128,61 @@ def test_douban_sync_maps_douban_404_to_400(tmp_path, monkeypatch):
     res = c.post("/api/douban/sync")
     assert res.status_code == 400
     assert "不存在" in res.json()["detail"] or "未公开" in res.json()["detail"]
+
+
+def test_manual_search_and_transfer(tmp_path, monkeypatch):
+
+
+    c, store = app(tmp_path)
+    store.set_setting("quark_cookie", "__puus=test")
+
+    class FakePansou:
+        def search(self, query):
+            return [
+                {"name": "沙丘2.1080p.mkv", "title": "沙丘2", "resolution": 1080, "size": 10, "share_url": "https://pan.quark.cn/s/a"},
+                {"name": "沙丘2.4K.mkv", "title": "沙丘2", "resolution": 2160, "size": 20, "share_url": "https://pan.quark.cn/s/b"},
+            ]
+
+        def close(self):
+            pass
+
+    class FakeQuark:
+        def submit(self, share_url, folder):
+            self.submitted = (share_url, folder)
+            return "task1"
+
+        def close(self):
+            pass
+
+    quark = FakeQuark()
+    application = c.app
+    application.state.worker._pansou_factory = lambda: FakePansou()
+    real_quark = application.state.worker._quark
+    application.state.worker._quark = lambda: quark
+
+    assert c.post("/api/search", json={"query": "  "}).status_code == 400
+    res = c.post("/api/search", json={"query": "沙丘2"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["query"] == "沙丘2"
+    assert [r["name"] for r in body["results"]] == ["沙丘2.4K.mkv", "沙丘2.1080p.mkv"]
+
+    res = c.post(
+        "/api/search/transfer",
+        json={"share_url": "https://pan.quark.cn/s/b", "name": "沙丘2.4K.mkv", "title": "沙丘2"},
+    )
+    assert res.status_code == 200
+    task = res.json()
+    assert task["state"] == "transferring"
+    assert "share_url" not in task
+    assert quark.submitted[0] == "https://pan.quark.cn/s/b"
+
+    state = c.get("/api/state").json()
+    assert [t["id"] for t in state["manual_tasks"]] == [task["id"]]
+
+    # 未绑定夸克时返回 400
+    application.state.worker._quark = real_quark
+    store.set_setting("quark_cookie", "")
+    bad = c.post("/api/search/transfer", json={"share_url": "https://pan.quark.cn/s/c", "name": "x"})
+    assert bad.status_code == 400
+    assert "绑定夸克" in bad.json()["detail"]
